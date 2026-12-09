@@ -1,10 +1,10 @@
 name: Java CI
 
-# Push to master publishes a new numbered -SNAPSHOT to maven.lucee-services.com, never Maven Central.
+# Push to master publishes a new numbered -SNAPSHOT to the Central snapshot repository and maven.lucee-services.com.
 # A manual run with deploy ticked publishes the next build number with the chosen qualifier:
 #   release (no qualifier): Maven Central and maven.lucee-services.com, plus a GitHub release
 #   ALPHA / BETA / RC:      signed install, maven.lucee-services.com and a GitHub pre-release, never Central
-#   SNAPSHOT:               signed install and maven.lucee-services.com, never Central
+#   SNAPSHOT:               Central snapshot repository and maven.lucee-services.com
 # Build numbers come from git tags, Maven Central, the Central snapshot repository, and maven.lucee-services.com.
 on:
   push:
@@ -347,9 +347,12 @@ jobs:
           set -euo pipefail
           # Only a final release (no qualifier) is deployed to Maven Central, using the same ossrh server
           # id, MAVEN_USERNAME / MAVEN_PASSWORD secrets and maven-settings.xml as the other extensions.
-          # ALPHA, BETA, RC and SNAPSHOT are signed with mvn install and published to maven.lucee-services.com
+          # ALPHA, BETA and RC are signed with mvn install and published to maven.lucee-services.com
           # by the s3 job (same shared extension-s3-upload.yml as MongoDB, HSQLDB and Image). Never Central.
-          if [[ "$VERSION" == *-SNAPSHOT ]] || [[ "$VERSION" =~ -(RC|BETA|ALPHA)$ ]]; then
+          if [[ "$VERSION" == *-SNAPSHOT ]]; then
+            echo "------- Maven Deploy snapshot $VERSION to the Central snapshot repository -------"
+            mvn -B -e clean deploy -Dgoal=deploy -DperformRelease=true -Drevision="$VERSION" --settings maven-settings.xml
+          elif [[ "$VERSION" =~ -(RC|BETA|ALPHA)$ ]]; then
             echo "------- Maven Install (signed) $VERSION, Lucee Maven repository (maven.lucee-services.com), never Central -------";
             mvn -B -e clean install -Dgoal=install -DperformRelease=true -Drevision="$VERSION" --settings maven-settings.xml
           else
