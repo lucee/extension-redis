@@ -91,6 +91,10 @@ public class RedisCache extends CacheSupport implements Command {
 
 	private Storage storage = new Storage(this);
 
+	// LDEV-7151: guards release(), so the storage thread and the pool are only shut down once
+	private final Object releaseLock = new Object();
+	private boolean released = false;
+
 	private Log log;
 
 	// secret manager
@@ -1054,6 +1058,31 @@ public class RedisCache extends CacheSupport implements Command {
 		}
 	}
 
+	/**
+	 * Called by Lucee (via reflection, lucee.runtime.cache.CacheUtil.release) when this cache instance is released:
+	 * when the cache connection is removed or replaced in the admin, on engine reset/shutdown and when application
+	 * defined caches are released (LDEV-7151).
+	 *
+	 * Stops the near-cache storage thread, which first writes the entries still pending to Redis (bounded by a timeout),
+	 * and then closes the Redis connection pool. Idempotent and thread-safe. Nothing changes while the cache is in use.
+	 */
+	public void release() {
+		synchronized (releaseLock) {
+			if (released) return;
+			released = true;
+		}
+		if (async) storage.shutdown();
+		RedisPool p = pool;
+		if (p != null) {
+			try {
+				p.close();
+			}
+			catch (Exception e) {
+				if (log != null) log.error("redis-cache", e);
+			}
+		}
+	}
+
 	// CachePro interface @Override
 	public void verify() throws IOException {
 		Redis conn = getConnection();
@@ -1093,10 +1122,45 @@ public class RedisCache extends CacheSupport implements Command {
 		private long retryDelay = RETRY_DELAY_MIN;
 		private long failureCount = 0;
 
+		// LDEV-7151: set by shutdown(), read by the drain thread; volatile, never read on the request hot path
+		private volatile boolean stopRequested = false;
+		// how long shutdown() waits for the drain thread to write the pending entries and end
+		private static final long SHUTDOWN_TIMEOUT = 5000L;
+
 		public Storage(RedisCache cache) {
 			this.cache = cache;
 			this.entries = new ConcurrentHashMap<>();
 			this.drainQueue = new ConcurrentLinkedQueue<>();
+			setName("redis-near-cache-storage-" + Integer.toHexString(System.identityHashCode(cache)));
+			// a released cache that was not shut down must not keep the JVM from exiting
+			setDaemon(true);
+		}
+
+		/**
+		 * Stops the drain thread (LDEV-7151). The thread writes the entries still pending first, shutdown() waits for that
+		 * for up to SHUTDOWN_TIMEOUT ms. Safe to call more than once and from several threads.
+		 */
+		void shutdown() {
+			stopRequested = true;
+			// wake the thread wherever it waits: for new entries, in the retry backoff, or in the write-commit delay
+			synchronized (tokenAddToNear) {
+				tokenAddToNear.notifyAll();
+			}
+			synchronized (this) {
+				this.notifyAll();
+			}
+			interrupt();
+			// let callers waiting in doJoin re-evaluate
+			synchronized (tokenAddToCache) {
+				tokenAddToCache.notifyAll();
+			}
+			if (Thread.currentThread() == this || !isAlive()) return;
+			try {
+				join(SHUTDOWN_TIMEOUT);
+			}
+			catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
 		}
 
 		public NearCacheEntry get(byte[] bkey) {
@@ -1108,6 +1172,8 @@ public class RedisCache extends CacheSupport implements Command {
 		}
 
 		public void doJoin(long count, boolean one) {
+			// nothing gets drained anymore once the cache is released (LDEV-7151)
+			if (stopRequested) return;
 
 			long startCurr = getCurrent();
 			// While the drain thread cannot reach Redis nothing will be drained, waiting would only block the
@@ -1120,7 +1186,7 @@ public class RedisCache extends CacheSupport implements Command {
 			int max = 100;
 			long curr;
 			// if we have entries, we wait until there are no entries anymore or they are newer than the request
-			while (true) {
+			while (!stopRequested) {
 				if (--max <= 0) {
 					break;
 				}
@@ -1157,10 +1223,10 @@ public class RedisCache extends CacheSupport implements Command {
 
 		@Override
 		public void run() {
-			while (true) {
+			while (!stopRequested) {
 				try {
 					ByteArrayWrapper wkey;
-					while ((wkey = drainQueue.poll()) != null) {
+					while (!stopRequested && (wkey = drainQueue.poll()) != null) {
 						// Re-read from the map — a newer put may have overwritten since enqueue.
 						NearCacheEntry entry = entries.get(wkey);
 						if (entry == null) continue;
@@ -1181,7 +1247,7 @@ public class RedisCache extends CacheSupport implements Command {
 						}
 					}
 					synchronized (tokenAddToNear) {
-						if (drainQueue.isEmpty()) tokenAddToNear.wait();
+						if (!stopRequested && drainQueue.isEmpty()) tokenAddToNear.wait();
 					}
 
 					if (cache.nearCacheWriteCommitDelay != null) {
@@ -1189,12 +1255,15 @@ public class RedisCache extends CacheSupport implements Command {
 					}
 				}
 				catch (Throwable e) {
+					// interrupted by shutdown(): leave the loop and flush what is pending
+					if (stopRequested) break;
 					onDrainFailure(e);
 					synchronized (this) {
 						try {
-							this.wait(retryDelay); // slow down in case of an issue
+							if (!stopRequested) this.wait(retryDelay); // slow down in case of an issue
 						}
 						catch (Exception ie) {
+							if (stopRequested) break;
 							if (cache.log != null) cache.log.error("redis-cache", ie);
 						}
 					}
@@ -1204,6 +1273,35 @@ public class RedisCache extends CacheSupport implements Command {
 					}
 				}
 			}
+			flushOnShutdown();
+		}
+
+		/**
+		 * Writes the entries still pending to Redis when the cache is released (LDEV-7151), so puts that were acknowledged
+		 * from the near cache are not lost. Stops at the first failure (e.g. Redis down), the entries are then dropped.
+		 */
+		private void flushOnShutdown() {
+			int flushed = 0;
+			ByteArrayWrapper wkey;
+			while ((wkey = drainQueue.poll()) != null) {
+				NearCacheEntry entry = entries.get(wkey);
+				if (entry == null) continue;
+				try {
+					cache.putBytes(entry.getByteKey(), entry.serialized(), entry.getExpires());
+				}
+				catch (Throwable t) {
+					if (cache.log != null) cache.log.debug("redis-cache",
+							"near cache storage stopped, " + entries.size() + " pending entries could not be written to Redis: " + t.getMessage());
+					break;
+				}
+				entries.remove(wkey, entry);
+				flushed++;
+			}
+			// let callers waiting in doJoin continue
+			synchronized (tokenAddToCache) {
+				tokenAddToCache.notifyAll();
+			}
+			if (cache.log != null) cache.log.debug("redis-cache", "near cache storage stopped, flushed " + flushed + " pending entries");
 		}
 
 		private void onDrainSuccess() {
