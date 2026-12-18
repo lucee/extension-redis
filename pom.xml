@@ -21,8 +21,7 @@
         <goal>install</goal>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.build.timestamp.format>yyyy-MM-dd HH:mm:ss</maven.build.timestamp.format>
-        <maven.compiler.source>11</maven.compiler.source>
-        <maven.compiler.target>11</maven.compiler.target>
+        <maven.compiler.release>11</maven.compiler.release>
         <id>60772C12-F179-D555-8E2CD2B4F7428718</id>
         <image>https://raw.githubusercontent.com/lucee/extension-redis/master/source/images/logo.png</image>
         <buildDate>${maven.build.timestamp}</buildDate>
